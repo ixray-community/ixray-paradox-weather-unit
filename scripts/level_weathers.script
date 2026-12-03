@@ -21,34 +21,49 @@ end
 function WeatherManager:reset()
 	printf("WeatherManager:WeatherManager():Reset()")
 	-- Загрузить кондлист с погодой.
-	local ini = ini_file("game.ltx")
-	local weather = utils.cfg_get_string(ini, level.name(), "weathers", db.actor, false, "", "[default]")
-	local postprocess = utils.cfg_get_string(ini, level.name(), "postprocess", db.actor, false, "")
-	if postprocess ~= nil then
-		printf("LEVEL POSTPROCESS: level: [%s], postprocess: [%s]", level.name(), postprocess)
+	local level_name = level.name()
+	local maps = ini_file("game_maps_single.ltx")
+	local weather = utils.cfg_get_string(maps, level_name, "weathers", db.actor, false, "")
+	local postprocess = utils.cfg_get_string(maps, level_name, "postprocess", db.actor, false, "")
+	if not weather or not postprocess then
+		local legacy = ini_file("game.ltx")
+		weather = weather or utils.cfg_get_string(legacy, level_name, "weathers", db.actor, false, "")
+		postprocess = postprocess or utils.cfg_get_string(legacy, level_name, "postprocess", db.actor, false, "")
+	end
+
+	if postprocess and postprocess ~= "" then
+		printf("LEVEL POSTPROCESS: level: [%s], postprocess: [%s]", level_name, postprocess)
 		level.add_pp_effector(postprocess, 999, true)
 	else
-		printf("LEVEL POSTPROCESS: level: [%s], postprocess: [none]", level.name())
 		level.remove_pp_effector(999)
 	end
-	if weather == "[default]" then
-		-- сетим дефолтовую погоду
-		self.weather_list = xr_logic.parse_condlist(db.actor, level.name(), "weather", "[default]")
-	else
-		self.weather_list = xr_logic.parse_condlist(db.actor, level.name(), "weather", weather)
+
+	if not weather or weather == "" then
+		weather = "[default]"
 	end
-    self:select_weather(true)
-	self.last_hour=level.get_time_hours()
+	self.weather_list = xr_logic.parse_condlist(db.actor, level_name, "weathers", weather)
+	self.weather_level = level_name
+	self:select_weather(true)
 end
 function WeatherManager:forced_weather_change()
 	self.forced_weather_change_on_time_change = true
 end
 -- Обновляем погоду раз в час.
 function WeatherManager:update()
-	if(level.is_wfx_playing()) then
+	if not db.actor then
+		return
+	end
+	if self.weather_level ~= level.name() or not self.weather_list then
+		self:reset()
+		return
+	end
+
+	if level.is_wfx_playing() then
 		self.weather_fx = level.get_weather()
+		self.wfx_time = level.get_wfx_time()
 	else
 		self.weather_fx = nil
+		self.wfx_time = 0
 	end
 	if not benchmark.weather then
 		if self.last_hour~=level.get_time_hours() then
@@ -64,7 +79,14 @@ function WeatherManager:update()
 end
 
 function WeatherManager:select_weather(now)
-	local weather = xr_logic.pick_section_from_condlist(db.actor, db.actor, self.weather_list)
+	if not db.actor then
+		return
+	end
+	if self.weather_level ~= level.name() or not self.weather_list then
+		self:reset()
+		return
+	end
+	local weather = xr_logic.pick_section_from_condlist(db.actor, db.actor, self.weather_list) or "[default]"
 	local graph=self:get_graph_by_name(weather)
 	local weather_section_name=""
 	-- Проверим, совпадает ли текущий граф уровня с полученным по кондлисту...
@@ -88,14 +110,19 @@ function WeatherManager:select_weather(now)
 	if now then
 		self.last_hour=level.get_time_hours()
 	end
+	if level.is_wfx_playing() then
+		self.weather_fx = level.get_weather()
+		self.wfx_time = level.get_wfx_time()
+		return
+	end
 	if self.forced_weather_change_on_time_change then
 		now = true
 		self.forced_weather_change_on_time_change = false
 	end
-	if not(self.weather_fx) then
-		level.set_weather(weather_section_name,now)
-	else
-		level.start_weather_fx_from_time(self.weather_fx, self.wfx_time)
+	level.set_weather(weather_section_name, now)
+	if self.weather_fx and not level.start_weather_fx_from_time(self.weather_fx, self.wfx_time) then
+		self.weather_fx = nil
+		self.wfx_time = 0
 	end
 	printf("WEATHER: '%s' now '%s'", weather_section_name, tostring(now))
 	-- if xrs_news then
@@ -196,7 +223,40 @@ function WeatherManager:unpack_graph_name(grn)
 	return grn
 end
 
+function WeatherManager:get_weather_fx()
+	if level.is_wfx_playing() then
+		return level.get_weather()
+	end
+	return self.weather_fx
+end
+
+local function next_chunk_is_release_body(F)
+	local start = F:r_tell()
+	if F:r_elapsed() < 6 then
+		return false
+	end
+	-- The base game writes the release-body block at this position.
+	local size = 4 + 2 * F:r_u16()
+	local valid = false
+	if F:r_elapsed() >= size then
+		F:r_seek(start + size)
+		valid = F:r_u16() == size
+	end
+	F:r_seek(start)
+	return valid
+end
+
 function WeatherManager:load(F)
+	self.weather_level = nil
+	self.weather_list = nil
+	self.weather_fx = nil
+	self.wfx_time = 0
+	self.forced_weather_change_on_time_change = false
+	self.state = {}
+	self.update_time = 0
+	if next_chunk_is_release_body(F) then
+		return
+	end
 	set_save_marker(F, "load", false, "WeatherManager")
 	printf("WEATHER LOAD")
 	--self.update_level  = F:r_stringZ();
@@ -225,9 +285,11 @@ function WeatherManager:save(F)
 	end
 	F:w_stringZ(self:get_state_as_string())
 	F:w_u32(self.update_time)
-	F:w_stringZ(tostring(self.weather_fx))
-	if(self.weather_fx) then
-		F:w_float(level.get_wfx_time())
+	local weather_fx = self:get_weather_fx()
+	F:w_stringZ(tostring(weather_fx))
+	if weather_fx then
+		local wfx_time = level.is_wfx_playing() and level.get_wfx_time() or self.wfx_time
+		F:w_float(wfx_time)
 	end
 	set_save_marker(F, "save", true, "WeatherManager")
 end

@@ -15,6 +15,7 @@ local START_MAX_SURGE_TIME 	= 6*60*60
 local MIN_SURGE_TIME 		= 12*60*60
 local MAX_SURGE_TIME 		= 24*60*60
 local prev_sec 				= 0
+local surge_phase_cam_eff = 90
 
 local immuned_to_surge_squads = {
 						["monster_predatory_day"] 	= true,
@@ -81,8 +82,10 @@ end
 
 function CSurgeManager:init_surge_covers()
 	local ini = self.ini
+	self.count = 0
+	self.covers = {}
 	for i = 0, ini:line_count("list")-1 do
-		temp1, id, temp2 = ini:r_line("list", i, "", "")
+		local _, id = ini:r_line("list", i, "", "")
 		local zone = db.zone_by_name[id]
 		if zone ~= nil then
 			self.count = self.count + 1
@@ -96,52 +99,36 @@ function CSurgeManager:init_surge_covers()
 end
 
 function CSurgeManager:get_nearest_cover()
-	if(self.loaded) then
-		self:init_surge_covers()
-	end
-	local hides = {}
-	utils.copy_table(hides, self.covers)
-	if(self.count>0) then
-		for k,v in pairs(hides) do
-			if (v.condlist) then
-				local sect = xr_logic.pick_section_from_condlist(db.actor, nil, v.condlist)
-				if(sect~="true" and sect~=nil) then
-					table.remove(hides, k)
-				end
-			end
-		end
-		local nearest_cover_id = hides[1]:id()
-		local nearest_cover_dist = hides[1]:position():distance_to(db.actor:position())
-		for k,v in pairs(hides) do
-			if db.storage[v:id()].object:inside(db.actor:position()) then
-				return v:id()
-			end
-			local dist = v:position():distance_to(db.actor:position())
-			if(dist<nearest_cover_dist) then
-				if(v.condlist) then
-					local sect = xr_logic.pick_section_from_condlist(db.actor, nil, v.condlist)
-					if(sect=="true") then
-						nearest_cover_id = v:id()
-						nearest_cover_dist = dist
-					end
-				else
-					nearest_cover_id = v:id()
-					nearest_cover_dist = dist
-				end
-			end
-		end
-		if(nearest_cover_id==hides[1]:id()) then
-			if(hides[1].condlist) then
-				local sect = xr_logic.pick_section_from_condlist(db.actor, nil, hides[1].condlist)
-				if(sect~="true" and sect~=nil) then
-					return nil
-				end
-			end
-		end
-		return nearest_cover_id
-	else
+	if not db.actor then
 		return nil
 	end
+	if self.loaded or self.covers_need_refresh then
+		self:init_surge_covers()
+		self.covers_need_refresh = device().precache_frame > 1
+	end
+
+	local actor_position = db.actor:position()
+	local nearest_id, nearest_distance
+	for _, cover in ipairs(self.covers or {}) do
+		local id = cover:id()
+		local entry = db.storage[id]
+		if entry and entry.object then
+			local condition
+			if cover.condlist then
+				condition = xr_logic.pick_section_from_condlist(db.actor, nil, cover.condlist)
+			end
+			if not condition or condition == "true" then
+				if entry.object:inside(actor_position) then
+					return id
+				end
+				local distance = cover:position():distance_to(actor_position)
+				if not nearest_distance or distance < nearest_distance then
+					nearest_id, nearest_distance = id, distance
+				end
+			end
+		end
+	end
+	return nearest_id
 end
 
 function CSurgeManager:update()
@@ -262,12 +249,12 @@ function CSurgeManager:update()
 			elseif(diff_sec>=65) and not(self.effector_set) then
                 xr_sound.set_sound_play(db.actor:id(), "blowout_wave_2")
 				level.add_pp_effector("paradox_beg.ppe", surge_shock_pp_eff, true)
-				level.add_cam_effector("camera_effects\\hit_back.anm")
+				level.add_cam_effector("camera_effects\\hit_back.anm", surge_phase_cam_eff, false, "")
 				self.effector_set = true
 			elseif(diff_sec>=25) and not(self.blowout_sound)then
 				xr_sound.set_sound_play(db.actor:id(), "blowout_begin")
 				level.add_pp_effector("paradox_beg.ppe", surge_shock_pp_eff, true)
-				level.add_cam_effector("camera_effects\\head_shot.anm")
+				level.add_cam_effector("camera_effects\\head_shot.anm", surge_phase_cam_eff, false, "")
 				xr_sound.play_sound_looped(db.actor:id(), "blowout_rumble")
 				xr_sound.set_volume_sound_looped(db.actor:id(), "blowout_rumble", 0.25)
 				self.blowout_sound = true
@@ -365,11 +352,14 @@ function CSurgeManager:end_surge(manual)
 	end
 	level.remove_pp_effector(surge_shock_pp_eff)
 	level.remove_cam_effector(earthquake_cam_eff)
+	level.remove_cam_effector(surge_phase_cam_eff)
 
-	if(manual or (self.time_forwarded and level_weathers.get_weather_manager().weather_fx)) then
-		level.stop_weather_fx()
---		level_weathers.get_weather_manager():select_weather(true)
-		level_weathers.get_weather_manager():forced_weather_change()
+	local weather_manager = level_weathers.get_weather_manager()
+	if manual or (self.time_forwarded and weather_manager:get_weather_fx()) then
+		if level.is_wfx_playing() then
+			level.stop_weather_fx()
+		end
+		weather_manager:forced_weather_change()
 	end
 
 	self.effector_set 			= false
@@ -677,6 +667,7 @@ function CSurgeManager:load(packet)
 	end
 	self._delta = packet:r_u32()
 	self.loaded = true
+	self.covers_need_refresh = true
 	set_save_marker(packet, "load", true, "SurgeHide")
 end
 
