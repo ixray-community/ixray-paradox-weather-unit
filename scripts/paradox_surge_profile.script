@@ -1,0 +1,36 @@
+local function configure_surge(profile)
+    profile.first_surge_min = 4 * 60 * 60
+    profile.first_surge_max = 6 * 60 * 60
+    profile.duration = 206
+    profile.lethal_time = 185
+    profile.warning_time = 25
+    profile.shock_time = 65
+    profile.shock_cue_until = 100
+    profile.shock_sound = "blowout_wave_2"
+    profile.warning_postprocess = "paradox_beg.ppe"
+    profile.shock_postprocess = "paradox_beg.ppe"
+    profile.restore_postprocess = "paradox_blow.ppe"
+    profile.survival_postprocess = "paradox_blow.ppe"
+    profile.warning_camera = "camera_effects\\head_shot.anm"
+    profile.shock_camera = "camera_effects\\hit_back.anm"
+end
+
+local function play_after_surge()
+    local actor = db.actor
+    if not actor then
+        return
+    end
+    local map = level.name()
+    if map == "zaton" then
+        xr_sound.set_sound_play(actor:id(), "zat_a2_stalker_barmen_after_surge")
+    elseif map == "jupiter" then
+        xr_sound.set_sound_play(actor:id(), "jup_a6_stalker_medik_after_surge")
+    elseif not has_alife_info("pri_b305_fifth_cam_end") then
+        xr_sound.set_sound_play(actor:id(), "pri_a17_kovalsky_after_surge")
+    end
+end
+
+function on_game_start()
+    RegisterScriptCallback("on_configure_surge", configure_surge)
+    RegisterScriptCallback("on_surge_completed", play_after_surge)
+end
