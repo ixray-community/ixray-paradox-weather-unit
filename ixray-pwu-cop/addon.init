@@ -1,2 +1,4 @@
 name: ixray-pwu-cop
 platform: cop
+depends: ixray-pwu-base
+

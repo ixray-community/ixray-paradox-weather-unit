@@ -1,2 +1,4 @@
 name: ixray-pwu-cs
 platform: cs
+depends: ixray-pwu-base
+

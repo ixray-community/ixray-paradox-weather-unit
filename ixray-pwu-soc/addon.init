@@ -1,0 +1,4 @@
+name: ixray-pwu-soc
+platform: soc
+depends: ixray-pwu-base
+
