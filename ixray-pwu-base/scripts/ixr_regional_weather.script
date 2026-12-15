@@ -1,0 +1,423 @@
+-- Shared by the three platform modules. Keep platform packet layouts unchanged.
+local Manager = {}
+Manager.__index = Manager
+
+local function game_minute(self)
+	return math.floor(game.get_game_time():diffSec(self.epoch) / 60)
+end
+
+local function read_section(ini, name)
+	local values = {}
+	if ini:section_exist(name) then
+		for i = 0, ini:line_count(name) - 1 do
+			local valid, key, value = ini:r_line(name, i, "", "")
+			if valid and key and key ~= "" then
+				values[key] = value
+			end
+		end
+	end
+	return values
+end
+
+local function read_periods(ini)
+	local periods = {}
+	for group, limits in pairs(read_section(ini, "weather_periods")) do
+		local low, high = limits:match("(%d+)%s*,%s*(%d+)")
+		if low and tonumber(low) > 0 and tonumber(low) <= tonumber(high) then
+			local period = {min = tonumber(low) * 60, max = tonumber(high) * 60}
+			for cycle in pairs(read_section(ini, group)) do
+				periods[cycle] = period
+			end
+		end
+	end
+	return periods
+end
+
+function create(options)
+	local self = setmetatable({}, Manager)
+	self.options = options
+	self.soc = options.platform == "soc"
+	self.epoch = game.CTime()
+	self.epoch:set(options.platform == "cs" and 2011 or 2012, 1, 1, 0, 0, 0, 0)
+	self.ini = ini_file("environment\\dynamic_weather_graphs.ltx")
+	self.periods = read_periods(self.ini)
+	self.graphs = {}
+	self.state = {}
+	self.update_time = 0
+	return self
+end
+
+function Manager:get_graph_by_name(name)
+	if self.graphs[name] == nil then
+		local graph = {}
+		for cycle, value in pairs(read_section(self.ini, name)) do
+			local weight = tonumber(value)
+			if weight and weight > 0 then
+				graph[cycle] = weight
+			end
+		end
+		self.graphs[name] = next(graph) and graph or false
+	end
+	return self.graphs[name] or nil
+end
+
+function Manager:pick_cycle(graph, previous)
+	local total = 0
+	for cycle, weight in pairs(graph) do
+		if not self.options.avoid_repeat or cycle ~= previous then
+			total = total + weight
+		end
+	end
+	if total == 0 then
+		return previous
+	end
+	local roll = math.random() * total
+	local selected
+	for cycle, weight in pairs(graph) do
+		if not self.options.avoid_repeat or cycle ~= previous then
+			selected = cycle
+			roll = roll - weight
+			if roll < 0 then
+				break
+			end
+		end
+	end
+	return selected
+end
+
+-- Older SoC saves kept only the active graph, cycle and whole hours in actor pstor.
+function Manager:read_actor_state(name, graph)
+	local prefix = self.options.pstor
+	local function read(key)
+		return xr_logic.pstor_retrieve(db.actor, prefix .. key)
+	end
+	if (read("group") or read("graph")) ~= name then
+		return
+	end
+	local cycle = read("cycle")
+	if graph[cycle] then
+		local hour = read("hour")
+		local end_hour = read("cycle_end") or (hour and hour + 1)
+		return {current = cycle, deadline = read("deadline") or (end_hour and end_hour * 60)}
+	end
+end
+
+function Manager:store_actor_state(name, state, minute)
+	-- The actor serializes pstor before it calls WeatherManager:save.
+	local prefix = self.options.pstor
+	local function store(key, value)
+		xr_logic.pstor_store(db.actor, prefix .. key, value)
+	end
+	store("cycle", state.current)
+	store("deadline", state.deadline)
+	local hour = math.floor(minute / 60)
+	if self.options.avoid_repeat then
+		store("group", name)
+		store("last_hour", hour)
+		store("cycle_end", math.ceil(state.deadline / 60))
+	else
+		store("graph", name)
+		store("hour", hour)
+	end
+end
+
+function Manager:dynamic_weather(name, graph, minute, saved)
+	local state = self.state[name]
+	if self.soc and not state and self.restore_pending then
+		state = self:read_actor_state(name, graph)
+	end
+	if not state and saved and saved.graph == name and graph[saved.section] then
+		state = {current = saved.section}
+	end
+	if not state then
+		state = {current = self:pick_cycle(graph)}
+	end
+	self.state[name] = state
+	if saved and saved.graph == name and saved.section == state.current then
+		state.deadline = saved.deadline or state.deadline
+	end
+	if self.last_minute and minute < self.last_minute then
+		state.deadline = nil
+	end
+	-- Advance once after sleep. An effect loaded from a save still owns the sky.
+	if state.deadline and minute >= state.deadline and not self.saved_fx then
+		state.current = state.following or self:pick_cycle(graph, state.current)
+		state.following = nil
+		state.deadline = nil
+	end
+	if not self.soc and not state.following then
+		state.following = self:pick_cycle(graph, state.current)
+	end
+	if not state.deadline then
+		local period = self.periods[state.current]
+		state.deadline = minute + (period and math.random(period.min, period.max) or 60)
+	end
+	if self.soc and (self.last_minute ~= minute or self.active_graph ~= name) then
+		self:store_actor_state(name, state, minute)
+	end
+	return "default_" .. state.current
+end
+
+function Manager:reset()
+	if not db.actor then
+		return
+	end
+	local name = level.name()
+	local maps = ini_file("game_maps_single.ltx")
+	local legacy
+	local function setting(key)
+		local value = utils.cfg_get_string(maps, name, key, db.actor, false, "")
+		if value == nil then
+			legacy = legacy or ini_file("game.ltx")
+			value = utils.cfg_get_string(legacy, name, key, db.actor, false, "")
+		end
+		return value
+	end
+	local postprocess = setting("postprocess")
+	if postprocess and postprocess ~= "" then
+		level.add_pp_effector(postprocess, 999, true)
+	else
+		level.remove_pp_effector(999)
+	end
+	local weather = setting("weathers")
+	if not weather or weather == "" then
+		weather = "dynamic_default"
+	end
+	self.weather_list = xr_logic.parse_condlist(db.actor, name, "weathers", weather)
+	self.update_level = name
+	self.applied_weather = nil
+	self:select_weather(true)
+end
+
+function Manager:forced_weather_change()
+	self.force_weather = true
+end
+
+function Manager:get_weather_fx()
+	if level.is_wfx_playing() then
+		return level.get_weather()
+	end
+	return self.saved_fx
+end
+
+function Manager:update()
+	if not db.actor then
+		return
+	end
+	if self.update_level ~= level.name() then
+		self:reset()
+		return
+	end
+	if level.is_wfx_playing() then
+		self.weather_fx = level.get_weather()
+		self.weather_pending = true
+		return
+	end
+	self.weather_fx = nil
+	if not self.soc and benchmark and benchmark.weather then
+		return
+	end
+	local minute = game_minute(self)
+	local poll = self.soc and time_global() >= self.update_time
+	if self.force_weather or self.weather_pending or minute ~= self.last_minute or poll then
+		self:select_weather(false, minute)
+	end
+end
+
+local function weather_fx_exists(name)
+	local fs = getFS()
+	return (fs:path_exist("$game_weather_effects$") and fs:exist("$game_weather_effects$", name .. ".ltx"))
+		or (system_ini():section_exist("weather_effects") and system_ini():line_exist("weather_effects", name))
+end
+
+function Manager:select_weather(now, minute)
+	if not db.actor then
+		return
+	end
+	if self.update_level ~= level.name() then
+		self:reset()
+		return
+	end
+	if level.is_wfx_playing() then
+		self.weather_fx = level.get_weather()
+		self.weather_pending = true
+		self.force_weather = self.force_weather or now
+		self.saved_fx = nil
+		return
+	end
+
+	local name = self.weather_list and xr_logic.pick_section_from_condlist(db.actor, db.actor, self.weather_list)
+	if not name or name == "" then
+		name = "dynamic_default"
+	end
+	local graph = self:get_graph_by_name(name)
+	local saved = self.restore_pending and self.options.read_state()
+	if saved and (saved.level or saved.level_name) ~= self.update_level then
+		self.saved_fx = nil
+		saved = nil
+	end
+	local explicit = minute == nil
+	minute = minute or game_minute(self)
+	local cycle = graph and self:dynamic_weather(name, graph, minute, saved) or name
+	local restored = saved and not self.force_weather and not self.weather_pending and not self.saved_fx
+		and (not saved.graph or saved.graph == name) and saved.cycle == cycle
+		and saved.past_cycle and saved.next_cycle and saved.past_section and saved.next_section
+		and level.restore_weather_cycle and level.restore_weather_cycle(
+			cycle, saved.past_cycle, saved.past_section, saved.next_cycle, saved.next_section)
+	if not restored and (explicit or now or self.force_weather or self.weather_pending or self.applied_weather ~= cycle) then
+		level.set_weather(cycle, now or self.force_weather or false)
+	end
+
+	local fx = self.saved_fx
+	self.saved_fx = nil
+	self.restore_pending = false
+	self.force_weather = false
+	self.weather_pending = false
+	self.active_graph = name
+	self.applied_weather = cycle
+	self.last_minute = minute
+	if self.soc then
+		self.update_time = time_global() + 1000
+	end
+	if fx and weather_fx_exists(fx) then
+		level.start_weather_fx_from_time(fx, self.saved_time)
+	end
+	self.weather_fx = self:get_weather_fx()
+	self.weather_pending = self.weather_fx ~= nil
+end
+
+-- Store transitions outside the actor packet. The two frames can belong to
+-- different cycles, even when their time of day identifiers match.
+function Manager:save_state()
+	if self.restore_pending or not self.update_level then
+		return
+	end
+	local saved = {level = self.update_level, graph = self.active_graph}
+	local state = self.state[self.active_graph]
+	if state then
+		saved.section = state.current
+		saved.deadline = state.deadline
+	end
+	if not level.is_wfx_playing() and level.get_weather_keyframe_cycle and self.update_level == level.name() then
+		local past = level.get_weather_keyframe_cycle(false)
+		local following = level.get_weather_keyframe_cycle(true)
+		if past and following then
+			saved.cycle = level.get_weather()
+			saved.past_cycle = past
+			saved.past_section = level.get_past_weather()
+			saved.next_cycle = following
+			saved.next_section = level.get_next_weather()
+		end
+	end
+	self.options.write_state(saved)
+end
+
+function Manager:get_state_as_string()
+	if self.soc then
+		return ""
+	end
+	local entries = {}
+	for name, state in pairs(self.state) do
+		table.insert(entries, name .. "=" .. state.current .. "," .. state.following)
+	end
+	return table.concat(entries, ";")
+end
+
+function Manager:load_state(data, fx, remaining)
+	self.state = {}
+	for name, current, following in data:gmatch("([^;=]+)=([^,;]+),([^;]+)") do
+		local graph = self:get_graph_by_name(name)
+		-- Ignore removed cycles when switching weather packs or updating a graph.
+		if graph and graph[current] then
+			if not graph[following] then
+				following = self:pick_cycle(graph, current)
+			end
+			self.state[name] = {current = current, following = following}
+		end
+	end
+	self.update_level = nil
+	self.weather_list = nil
+	self.active_graph = nil
+	self.last_minute = nil
+	self.applied_weather = nil
+	self.force_weather = false
+	self.weather_pending = false
+	self.saved_fx = fx ~= "nil" and fx ~= "" and fx or nil
+	self.saved_time = remaining
+	self.weather_fx = self.saved_fx
+	self.restore_pending = true
+end
+
+-- Unmodified CoP saves have no weather block before Crelease_body. Check its
+-- count, level id and trailing size without consuming the next manager's data.
+local function next_chunk_is_release_body(packet)
+	local start = packet:r_tell()
+	if packet:r_elapsed() < 6 then
+		return false
+	end
+	local size = 4 + 2 * packet:r_u16()
+	local valid = false
+	if packet:r_elapsed() >= size then
+		packet:r_seek(start + size)
+		valid = packet:r_u16() == size
+	end
+	packet:r_seek(start)
+	return valid
+end
+
+function Manager:load(packet)
+	if self.soc then
+		packet:r_stringZ()
+		packet:r_u32()
+		self.update_time = 0
+		self:load_state("", nil, 0)
+		return
+	end
+	if self.options.platform == "cop" and next_chunk_is_release_body(packet) then
+		self.update_time = 0
+		self:load_state("", nil, 0)
+		return
+	end
+	set_save_marker(packet, "load", false, "WeatherManager")
+	local data = packet:r_stringZ()
+	self.update_time = packet:r_u32()
+	local fx = packet:r_stringZ()
+	self:load_state(data, fx, fx ~= "nil" and packet:r_float() or 0)
+	set_save_marker(packet, "load", true, "WeatherManager")
+end
+
+function Manager:save(packet)
+	self:save_state()
+	if self.soc then
+		packet:w_stringZ(self.update_level or "")
+		packet:w_u32(self.update_time)
+		return
+	end
+	set_save_marker(packet, "save", false, "WeatherManager")
+	packet:w_stringZ(self:get_state_as_string())
+	packet:w_u32(self.update_time)
+	local fx = self:get_weather_fx()
+	packet:w_stringZ(tostring(fx))
+	if fx then
+		packet:w_float(level.is_wfx_playing() and level.get_wfx_time() or self.saved_time)
+	end
+	set_save_marker(packet, "save", true, "WeatherManager")
+end
+
+function Manager:Serialize(object)
+	object:ForChunk("WeatherManager", function()
+		local saving = object:IsSave()
+		if saving then
+			self:save_state()
+		end
+		local data = object:s_stringZ(saving and self:get_state_as_string() or "")
+		self.update_time = object:s_u32(self.update_time)
+		local fx = saving and self:get_weather_fx()
+		local remaining = fx and (level.is_wfx_playing() and level.get_wfx_time() or self.saved_time)
+		local stored_fx = object:s_stringZ(saving and tostring(fx) or "")
+		local stored_time = object:s_float(remaining or 0)
+		if not saving then
+			self:load_state(data, stored_fx, stored_time)
+		end
+	end)
+end

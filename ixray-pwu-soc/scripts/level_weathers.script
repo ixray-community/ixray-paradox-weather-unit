@@ -1,0 +1,30 @@
+local weather_manager = nil
+local storage_key = "paradox_soc_weather"
+
+-- IX-Ray scopes storage by the calling script. Keep existing saves under level_weathers.
+local function read_state()
+	local saved = GetStorageVar and GetStorageVar(storage_key)
+	return saved
+end
+
+local function write_state(saved)
+	if SetStorageVar then
+		SetStorageVar(storage_key, saved)
+	end
+end
+
+function WeatherManager()
+	return ixr_regional_weather.create({
+		platform = "soc",
+		pstor = "paradox_weather_",
+		read_state = read_state,
+		write_state = write_state,
+	})
+end
+
+function get_weather_manager()
+	if not weather_manager then
+		weather_manager = WeatherManager()
+	end
+	return weather_manager
+end
