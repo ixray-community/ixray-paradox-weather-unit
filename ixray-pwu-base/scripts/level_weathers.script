@@ -1,4 +1,14 @@
--- Shared by the three platform modules. Keep platform packet layouts unchanged.
+-- Keep the original storage keys and packet layouts for each game.
+local platform = is_soc() and "soc" or is_cs() and "cs" or "cop"
+local storage_keys = {
+	soc = "paradox_soc_weather",
+	cs = "paradox_weather_cycle",
+	cop = "paradox_weather_cycle",
+}
+local storage_key = storage_keys[platform]
+local pstor_prefix = "paradox_weather_"
+local weather_manager
+
 local Manager = {}
 Manager.__index = Manager
 
@@ -33,18 +43,24 @@ local function read_periods(ini)
 	return periods
 end
 
-function create(options)
+function WeatherManager()
 	local self = setmetatable({}, Manager)
-	self.options = options
-	self.soc = options.platform == "soc"
+	self.soc = platform == "soc"
 	self.epoch = game.CTime()
-	self.epoch:set(options.platform == "cs" and 2011 or 2012, 1, 1, 0, 0, 0, 0)
+	self.epoch:set(platform == "cs" and 2011 or 2012, 1, 1, 0, 0, 0, 0)
 	self.ini = ini_file("environment\\dynamic_weather_graphs.ltx")
 	self.periods = read_periods(self.ini)
 	self.graphs = {}
 	self.state = {}
 	self.update_time = 0
 	return self
+end
+
+function get_weather_manager()
+	if not weather_manager then
+		weather_manager = WeatherManager()
+	end
+	return weather_manager
 end
 
 function Manager:get_graph_by_name(name)
@@ -61,25 +77,18 @@ function Manager:get_graph_by_name(name)
 	return self.graphs[name] or nil
 end
 
-function Manager:pick_cycle(graph, previous)
+function Manager:pick_cycle(graph)
 	local total = 0
-	for cycle, weight in pairs(graph) do
-		if not self.options.avoid_repeat or cycle ~= previous then
-			total = total + weight
-		end
-	end
-	if total == 0 then
-		return previous
+	for _, weight in pairs(graph) do
+		total = total + weight
 	end
 	local roll = math.random() * total
 	local selected
 	for cycle, weight in pairs(graph) do
-		if not self.options.avoid_repeat or cycle ~= previous then
-			selected = cycle
-			roll = roll - weight
-			if roll < 0 then
-				break
-			end
+		selected = cycle
+		roll = roll - weight
+		if roll < 0 then
+			break
 		end
 	end
 	return selected
@@ -87,9 +96,8 @@ end
 
 -- Older SoC saves kept only the active graph, cycle and whole hours in actor pstor.
 function Manager:read_actor_state(name, graph)
-	local prefix = self.options.pstor
 	local function read(key)
-		return xr_logic.pstor_retrieve(db.actor, prefix .. key)
+		return xr_logic.pstor_retrieve(db.actor, pstor_prefix .. key)
 	end
 	if (read("group") or read("graph")) ~= name then
 		return
@@ -104,21 +112,13 @@ end
 
 function Manager:store_actor_state(name, state, minute)
 	-- The actor serializes pstor before it calls WeatherManager:save.
-	local prefix = self.options.pstor
 	local function store(key, value)
-		xr_logic.pstor_store(db.actor, prefix .. key, value)
+		xr_logic.pstor_store(db.actor, pstor_prefix .. key, value)
 	end
 	store("cycle", state.current)
 	store("deadline", state.deadline)
-	local hour = math.floor(minute / 60)
-	if self.options.avoid_repeat then
-		store("group", name)
-		store("last_hour", hour)
-		store("cycle_end", math.ceil(state.deadline / 60))
-	else
-		store("graph", name)
-		store("hour", hour)
-	end
+	store("graph", name)
+	store("hour", math.floor(minute / 60))
 end
 
 function Manager:dynamic_weather(name, graph, minute, saved)
@@ -141,12 +141,12 @@ function Manager:dynamic_weather(name, graph, minute, saved)
 	end
 	-- Advance once after sleep. An effect loaded from a save still owns the sky.
 	if state.deadline and minute >= state.deadline and not self.saved_fx then
-		state.current = state.following or self:pick_cycle(graph, state.current)
+		state.current = state.following or self:pick_cycle(graph)
 		state.following = nil
 		state.deadline = nil
 	end
 	if not self.soc and not state.following then
-		state.following = self:pick_cycle(graph, state.current)
+		state.following = self:pick_cycle(graph)
 	end
 	if not state.deadline then
 		local period = self.periods[state.current]
@@ -251,7 +251,7 @@ function Manager:select_weather(now, minute)
 		name = "dynamic_default"
 	end
 	local graph = self:get_graph_by_name(name)
-	local saved = self.restore_pending and self.options.read_state()
+	local saved = self.restore_pending and GetStorageVar and GetStorageVar(storage_key)
 	if saved and (saved.level or saved.level_name) ~= self.update_level then
 		self.saved_fx = nil
 		saved = nil
@@ -309,7 +309,9 @@ function Manager:save_state()
 			saved.next_section = level.get_next_weather()
 		end
 	end
-	self.options.write_state(saved)
+	if SetStorageVar then
+		SetStorageVar(storage_key, saved)
+	end
 end
 
 function Manager:get_state_as_string()
@@ -330,7 +332,7 @@ function Manager:load_state(data, fx, remaining)
 		-- Ignore removed cycles when switching weather packs or updating a graph.
 		if graph and graph[current] then
 			if not graph[following] then
-				following = self:pick_cycle(graph, current)
+				following = self:pick_cycle(graph)
 			end
 			self.state[name] = {current = current, following = following}
 		end
@@ -373,7 +375,7 @@ function Manager:load(packet)
 		self:load_state("", nil, 0)
 		return
 	end
-	if self.options.platform == "cop" and next_chunk_is_release_body(packet) then
+	if platform == "cop" and next_chunk_is_release_body(packet) then
 		self.update_time = 0
 		self:load_state("", nil, 0)
 		return

@@ -25,8 +25,8 @@ Alternative link: https://ap-pro.ru/forums/topic/13710-paradox-weather-unit-ix-r
 
 | Directory | Game | Contents |
 | --- | --- | --- |
-| `ixray-pwu-base` | All three | Shared weather cycles, sky textures, ambient sound, and renderer settings |
-| `ixray-pwu-soc` | Shadow of Chernobyl | Dynamic outdoor weather and a save-compatible weather manager |
+| `ixray-pwu-base` | All three | Shared weather manager, weather cycles, sky textures, ambient sound, and renderer settings |
+| `ixray-pwu-soc` | Shadow of Chernobyl | Outdoor weather assignments |
 | `ixray-pwu-cs` | Clear Sky | Regional weather, Marsh introduction, and level ambient overrides |
 | `ixray-pwu-cop` | Call of Pripyat | Regional weather, level music, and Paradox emission effects and profile |
 
